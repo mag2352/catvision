@@ -3,6 +3,7 @@ Klient: ws://host:7681/<kanał*100+strumień>?version=0.1&cipherSuites=0&session
 Klient po otwarciu wysyła 44B playCmd; serwer odpowiada 40B nagłówkiem 'IMKH' i dalej strumieniem PS."""
 import socket, threading, struct, hashlib, base64, subprocess, sys, os, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from codecstr import codec_from_probe as _codec_from_probe
 
 
 def _drain(sock):
@@ -88,7 +89,7 @@ def real_cam(ch):
     return c if c and c.get("ip") and c.get("user") and c.get("enabled", 1) else None
 
 
-def stream_playback(sock, n, start, speed=1.0):
+def stream_playback(sock, n, start, speed=1.0, transcode=True, aud=False):
     import tempfile
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import playback
@@ -98,26 +99,51 @@ def stream_playback(sock, n, start, speed=1.0):
     if not segs:
         ws_send(sock, b"", 8); return
     off = max(0.0, t0 - segs[0][1])
+    native = not transcode and speed == 1.0
+    video_codec = "avc1.42C028"
+    if native:
+        ffprobe = os.environ.get("FFPROBE", "ffprobe")
+        try:
+            probe = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_data",
+                                    "-show_entries", "stream=codec_name,extradata", "-of", "json", segs[0][0]],
+                                   capture_output=True, text=True, timeout=25)
+            if probe.returncode:
+                raise RuntimeError("ffprobe failed: %s" % probe.stderr.strip())
+            video_codec = _codec_from_probe(probe.stdout)
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError) as e:
+            print("ws_stream playback passthrough unavailable; transcoding: %s" % e, flush=True)
+            native = False
+
     lst = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
     for i, (pth, *_) in enumerate(segs):
         lst.write("file '%s'\n" % pth.replace("'", "'\\''"))
         if i == 0 and off > 0: lst.write("inpoint %.2f\n" % off)   # nie "-ss" przy concat: dekoder startuje bez klatki odniesienia (szary obraz, #22)
     lst.close()
-    cmd = [FFMPEG, "-loglevel", "error", "-readrate", "%g" % speed, "-readrate_initial_burst", "6", "-flags", "-output_corrupt", "-f", "concat", "-safe", "0", "-i", lst.name, "-an",
-           "-vf", "scale='min(1280,iw)':-2" + (",setpts=PTS/%g" % speed if speed != 1 else ""), "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-           "-profile:v", "baseline", "-level", "4.0", "-g", "40", "-bf", "0", "-pix_fmt", "yuv420p",
-           "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "100000", "-flush_packets", "1", "-f", "mp4", "-"]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
-    ws_send(sock, b"avc1.42C028", 1)
-    threading.Thread(target=_drain, args=(sock,), daemon=True).start()
+    audio_map = ["-map", "0:a:0?"] if aud else []
+    audio_enc = ["-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "32k"] if aud else ["-an"]
+    cmd = [FFMPEG, "-loglevel", "error", "-readrate", "%g" % speed, "-flags", "-output_corrupt", "-f", "concat", "-safe", "0", "-i", lst.name, "-map", "0:v:0", *audio_map]
+    if native:
+        tag = "hvc1" if video_codec.startswith("hvc1.") else "avc1"
+        cmd += ["-c:v", "copy", "-tag:v", tag, *audio_enc]
+    else:
+        cmd += ["-vf", "scale='min(1280,iw)':-2" + (",setpts=PTS/%g" % speed if speed != 1 else ""),
+                "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                "-profile:v", "baseline", "-level", "4.0", "-g", "40", "-bf", "0", "-pix_fmt", "yuv420p", *audio_enc]
+    cmd += ["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "100000", "-flush_packets", "1", "-f", "mp4", "-"]
+    p = None
     try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+        ws_send(sock, (video_codec + (",mp4a.40.2" if aud else "")).encode(), 1)
+        threading.Thread(target=_drain, args=(sock,), daemon=True).start()
         while True:
             d = p.stdout.read1(65536)
             if not d: break
             ws_send(sock, d)
         ws_send(sock, b"", 8)
     finally:
-        p.kill(); os.unlink(lst.name)
+        if p:
+            p.kill()
+        os.unlink(lst.name)
 
 
 def stream_fmp4(sock, path):
@@ -125,23 +151,47 @@ def stream_fmp4(sock, path):
     from urllib.parse import parse_qs, urlparse
     q = parse_qs(urlparse(path).query)
     aud = q.get("audio", ["0"])[0] == "1"
+    transcode = q.get("transcode", ["0"])[0] == "1"
     if q.get("start"):
         try: sp = max(0.5, min(8.0, float(q.get("speed", ["1"])[0])))
         except ValueError: sp = 1.0
-        return stream_playback(sock, n, q["start"][0], sp)
+        return stream_playback(sock, n, q["start"][0], sp, transcode, aud)
     cam = real_cam(ch)
     if cam:
         from urllib.parse import quote
         import camsrc
-        w = 1920 if st == 1 else 1280
-        src = [FFMPEG, "-loglevel", "error", "-flags", "-output_corrupt", *camsrc.input_args(cam, n), *(["-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "32k"] if aud else ["-an"]),
-               "-vf", f"scale='min({w},iw)':-2", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
-               "-profile:v", "baseline", "-level", "4.0", "-g", "40", "-bf", "0"]
+        pre = camsrc.input_args(cam, n)
+        audio_map = ["-map", "0:a:0?"] if aud else []
+        audio_enc = ["-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-ar", "16000", "-ac", "1", "-b:a", "32k"] if aud else ["-an"]
+        codec = None
+        if not transcode:   # passthrough; kazda porazka probe => cicho wracamy do transkodowania (klient dostanie avc1)
+            try:
+                ffprobe = os.environ.get("FFPROBE", "ffprobe")
+                probe = subprocess.run([ffprobe, "-v", "error", *pre, "-select_streams", "v:0", "-show_data",
+                                        "-show_entries", "stream=codec_name,extradata", "-of", "json"],
+                                       capture_output=True, text=True, timeout=25)
+                if probe.returncode:
+                    raise RuntimeError("ffprobe failed: %s" % probe.stderr.strip())
+                codec = _codec_from_probe(probe.stdout)
+            except Exception as ex:
+                print("WS fmp4 passthrough niedostepny (%r) - transkodowanie" % ex, flush=True)
+        if codec:
+            tag = ["-tag:v", "hvc1"] if codec.startswith("hvc1") else []   # Safari/MSE wymaga hvc1 (ffmpeg domyslnie daje hev1)
+            src = [FFMPEG, "-loglevel", "error", "-flags", "-output_corrupt", *pre,
+                   "-map", "0:v:0", *audio_map, *audio_enc, "-c:v", "copy", *tag]
+        else:
+            w = 1920 if st == 1 else 1280
+            codec = "avc1.42C028"
+            src = [FFMPEG, "-loglevel", "error", "-flags", "-output_corrupt", *pre,
+                   "-map", "0:v:0", *audio_map, *audio_enc,
+                   "-vf", f"scale='min({w},iw)':-2", "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
+                   "-profile:v", "baseline", "-level", "4.0", "-g", "40", "-bf", "0", "-pix_fmt", "yuv420p"]
     else:
         src = test_source(ch, st)[:-3]
-    p = subprocess.Popen(src + ["-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov+default_base_moof",
+    p = subprocess.Popen(src + ["-movflags", "frag_keyframe+empty_moov+default_base_moof",
                                 "-frag_duration", "100000", "-flush_packets", "1", "-f", "mp4", "-"], stdout=subprocess.PIPE)   # fragment co ~100 ms (nie co GOP – dawalo paczki co kilka s)
-    ws_send(sock, (("avc1.42C028" if cam else "avc1.42C01F") + (",mp4a.40.2" if aud else "")).encode(), 1)
+    video_codec = codec if cam else "avc1.42C01F"
+    ws_send(sock, (video_codec + (",mp4a.40.2" if aud else "")).encode(), 1)
     threading.Thread(target=_drain, args=(sock,), daemon=True).start()
     try:
         while True:

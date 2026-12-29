@@ -161,24 +161,60 @@ def _evdb():
     return c
 
 
+EV_MAX_S = float(os.environ.get("EV_MAX_S", "300"))          # maks. czas jednego zdarzenia (0 = bez limitu)
+EV_COOLDOWN_S = float(os.environ.get("EV_COOLDOWN_S", "120"))  # po osiagnieciu limitu ignorujemy kolejne 'active' tego typu
+EV_GAP_S = float(os.environ.get("EV_GAP_S", "30"))   # przerwa miedzy 'active' bez 'inactive', po ktorej zdarzenie uznajemy za zakonczone
+_EV_META = {}    # (cam, typ) -> [start, odnowienia, ostatnie active]
+_EV_MUTE = {}    # (cam, typ) -> do kiedy ignorowac 'active'
+
+
 def cam_ev_record(cid, et, state):
-    """Zdarzenie z kamery -> events.db (podstawa nagrywania/capture); heartbeat src.ts informuje motion.py, ze FFmpeg nie jest potrzebny."""
+    """Zdarzenie z kamery -> events.db (podstawa nagrywania/capture); heartbeat src.ts informuje motion.py, ze FFmpeg nie jest potrzebny.
+    Zdarzenie trwa maks. EV_MAX_S: kamera zglaszajaca ruch bez przerwy (np. bez 'inactive') trzymala by segmenty dobami."""
     now = time.time(); typ = {"vmd": "vmd"}.get(et, et)
     try:
         c = _evdb()
         c.execute("INSERT OR REPLACE INTO src(cam,ts) VALUES(?,?)", (cid, now))
         k = (cid, typ)
         if state == "active":
+            if now < _EV_MUTE.get(k, 0):
+                c.commit(); c.close(); return
             i = _EV_OPEN.get(k)
+            m0 = _EV_META.get(k)
+            if i and m0 and now - m0[2] > EV_GAP_S:
+                # kamera nie wyslala 'inactive' (np. tylko pojedyncze 'active'): stare zdarzenie konczy sie na ostatnim 'active'
+                c.execute("UPDATE ev SET end=? WHERE id=?", (m0[2] + 10, i)); _EV_OPEN.pop(k, None); _EV_META.pop(k, None)
+                print(f"zdarzenie kamera {cid} {typ} zakonczone bez 'inactive' po {m0[2] - m0[0]:.0f} s (odnowien: {m0[1]}); nowe po przerwie {now - m0[2]:.0f} s", flush=True)
+                i = None
             if i:
-                c.execute("UPDATE ev SET end=? WHERE id=?", (now + 10, i))
+                m = _EV_META.setdefault(k, [now, 0, now]); m[1] += 1; m[2] = now
+                if EV_MAX_S and now - m[0] >= EV_MAX_S:
+                    c.execute("UPDATE ev SET end=? WHERE id=?", (now, i)); _EV_OPEN.pop(k, None); _EV_META.pop(k, None)
+                    _EV_MUTE[k] = now + EV_COOLDOWN_S
+                    print(f"zdarzenie kamera {cid} {typ} uciete po {now - m[0]:.0f} s (odnowien: {m[1]}, kamera nie wysyla 'inactive'); "
+                          f"kolejne ignorowane {EV_COOLDOWN_S:.0f} s", flush=True)
+                else:
+                    c.execute("UPDATE ev SET end=? WHERE id=?", (now + 10, i))
             else:
                 _EV_OPEN[k] = c.execute("INSERT INTO ev(cam,type,start,end) VALUES(?,?,?,?)", (cid, typ, now, now + 10)).lastrowid
+                _EV_META[k] = [now, 0, now]
         elif k in _EV_OPEN:
+            m = _EV_META.pop(k, [now, 0, now])
             c.execute("UPDATE ev SET end=? WHERE id=?", (now, _EV_OPEN.pop(k)))
+            if now - m[0] >= 60: print(f"zdarzenie kamera {cid} {typ} zakonczone po {now - m[0]:.0f} s (odnowien: {m[1]})", flush=True)
         c.commit(); c.close()
     except Exception as e:
         print("cam_ev_record", e, flush=True)
+
+
+def cam_ev_close_all(cid):
+    """Utrata strumienia zdarzen kamery -> zamykamy otwarte zdarzenia (inaczej 'active' wisi do restartu)."""
+    for k in [k for k in _EV_OPEN if k[0] == cid]:
+        try:
+            c = _evdb(); c.execute("UPDATE ev SET end=? WHERE id=?", (time.time(), _EV_OPEN.pop(k))); c.commit(); c.close()
+            m = _EV_META.pop(k, None)
+            print(f"zdarzenie kamera {cid} {k[1]} zamkniete (utrata strumienia zdarzen, {time.time() - m[0]:.0f} s)" if m else f"zdarzenie kamera {cid} {k[1]} zamkniete", flush=True)
+        except Exception as e: print("cam_ev_close_all", e, flush=True)
 
 
 FACE_KEEP_DAYS = float(os.environ.get("FACE_KEEP_DAYS", "14"))
@@ -285,6 +321,7 @@ def cam_stream(cid):
                 if len(buf) > 65536: buf = b""
                 break
             buf = buf[i + len(txt[:e].encode()):]
+            _sample(int(cid), txt[:e])
             if isinstance(jo, dict) and jo.get("eventType") == "AccessControllerEvent":
                 a_ = jo.get("AccessControllerEvent") or {}
                 try:
@@ -307,6 +344,7 @@ def cam_stream(cid):
                 break
             xml = buf[a:b + 25].decode("utf-8", "replace")
             buf = buf[b + 25:]
+            _sample(int(cid), xml)
             et = (re.search(r"<eventType>([^<]+)</eventType>", xml) or [None, ""])[1].strip().lower()
             if et not in ("heartbeat", "videoloss", "vmd", ""):
                 try:
@@ -331,6 +369,16 @@ def cam_stream(cid):
 
 
 _STREAM_WAIT = {}
+ALERT_SAMPLES = {}      # (kamera, typ, stan, cel) -> (ts, surowa tresc) - ostatni przyklad kazdego rodzaju, do pakietu debug
+
+
+def _sample(cid, raw):
+    def f(tag):
+        m = re.search(r'[<"]%s(?:>|"\s*:\s*")([^<"]*)' % tag, raw)
+        return m.group(1).strip().lower() if m else ""
+    k = (cid, f("eventType"), f("eventState"), f("targetType") or f("detectionTarget"))
+    if k in ALERT_SAMPLES or len(ALERT_SAMPLES) < 200:
+        ALERT_SAMPLES[k] = (time.time(), raw[:6000])
 
 
 def image_loop(snapshot):
@@ -475,6 +523,11 @@ def stall_watch():
             print("stall_watch", e, flush=True)
 
 
+def _stream_run(cid):
+    try: cam_stream(cid)
+    finally: cam_ev_close_all(cid)
+
+
 def cam_stream_manager():
     """Utrzymuje watek alertStream per kamera (ponawia po rozlaczeniu)."""
     ths = {}
@@ -485,7 +538,7 @@ def cam_stream_manager():
             if c.get("enabled", True) and c.get("ip") and (t is None or not t.is_alive()) and time.time() >= _STREAM_WAIT.get(cid, 0):
                 _STREAM_WAIT[cid] = time.time() + 5
                 import threading
-                t = threading.Thread(target=cam_stream, args=(cid,), daemon=True)
+                t = threading.Thread(target=_stream_run, args=(cid,), daemon=True)
                 ths[cid] = t
                 t.start()
         time.sleep(5)
